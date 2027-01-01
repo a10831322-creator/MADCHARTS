@@ -106,6 +106,10 @@ def mover_stop(estado, op, precio, cantidad):
             if habia:
                 try:
                     _poner_stop(op, op["stop"], cantidad)  # recuperar el nivel anterior
+                    if not op.get("aviso_stop"):  # una sola vez, no cada 10 s
+                        avisar(estado, f"⚠️ {gestion.nombre(op)}: BingX rechaza el stop nuevo en "
+                                       f"{gestion.f(precio)}. Sigue el anterior en {gestion.f(op['stop'])}. {e2}")
+                        op["aviso_stop"] = True
                     return False
                 except broker.ErrorBingX as e3:
                     logging.error("%s: tampoco vuelve el stop anterior: %s", op["simbolo"], e3)
@@ -118,6 +122,7 @@ def mover_stop(estado, op, precio, cantidad):
         except broker.ErrorBingX as e:
             logging.warning("No se canceló el stop antiguo: %s", e)
     op["stop"] = precio
+    op.pop("aviso_stop", None)
     return True
 
 
@@ -236,17 +241,15 @@ def _vigilar_una(estado, s, op, abiertas):
     if (op["mejor"] - op["tp1"]) * d >= 0:
         op["tocado"] = True
 
+    # Primero se protege: un parcial que falle no puede dejar el stop sin mover
+    _proteger(estado, op, marca, cantidad)
     if config.PARCIALES:
-        for clave in ("tp1", "tp2"):
-            if not op.get(clave + "_ok") and (marca - op[clave]) * d >= 0:
-                factor = 10 ** op["dec_cant"]
-                parte = math.floor(op.setdefault("inicial", cantidad) * 0.25 * factor) / factor
-                if parte > 0:
-                    cerrar_mercado(op, parte)
-                    avisar(estado, f"🎯 {gestion.nombre(op)}: cerrado 25% en {clave.upper()}")
-                op[clave + "_ok"] = True
-                return
+        _parciales(estado, op, marca, cantidad)
 
+
+def _proteger(estado, op, marca, cantidad):
+    """Al ganar BE_EN_R: stop a la entrada + comisiones y la operación sigue abierta."""
+    d = op["lado"]
     ganado_r = (op["mejor"] - op["precio"]) * d / op["r"]
     if not op["be"] and config.BE_EN_R > 0 and ganado_r >= config.BE_EN_R:
         nivel = op["precio"] * (1 + d * config.COSTE_PCT / 100)
@@ -258,6 +261,19 @@ def _vigilar_una(estado, s, op, abiertas):
         if (nivel - op["stop"]) * d >= 0.25 * op["r"] and (marca - nivel) * d > 0:
             if mover_stop(estado, op, nivel, cantidad):
                 avisar(estado, f"📈 {gestion.nombre(op)}: stop sube a {gestion.f(op['stop'])}")
+
+
+def _parciales(estado, op, marca, cantidad):
+    d = op["lado"]
+    for clave in ("tp1", "tp2"):
+        if not op.get(clave + "_ok") and (marca - op[clave]) * d >= 0:
+            factor = 10 ** op["dec_cant"]
+            parte = math.floor(op.setdefault("inicial", cantidad) * 0.25 * factor) / factor
+            if parte > 0:
+                cerrar_mercado(op, parte)
+                avisar(estado, f"🎯 {gestion.nombre(op)}: cerrado 25% en {clave.upper()}")
+            op[clave + "_ok"] = True
+            return
 
 
 def _fallo(estado, clave, error):
